@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crow Vanish</title>
+<style>
+:root{--ink:#08080b;--ash:#9a949a;--bone:#f1eaea;--blood:#b3121b}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--ink);color:var(--bone);font-family:Georgia,"Times New Roman",serif;overflow:hidden}
+#stage{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+canvas{max-width:100vw;max-height:100vh;background:#000}
+#hud{position:fixed;left:16px;top:14px;right:16px;display:flex;gap:14px;align-items:center;pointer-events:none;text-shadow:0 1px 6px #000}
+#status{font-size:18px;letter-spacing:.02em}
+#bar{width:120px;height:4px;background:#ffffff30;border-radius:2px;overflow:hidden}
+#bar i{display:block;height:100%;width:0;background:var(--blood)}
+#tools{position:fixed;right:16px;bottom:14px;display:flex;gap:8px}
+button{font:inherit;color:var(--bone);background:#14141a;border:1px solid #ffffff30;padding:9px 14px;border-radius:6px;cursor:pointer}
+button:hover{border-color:var(--blood)}
+button:focus-visible{outline:2px solid var(--blood);outline-offset:2px}
+#hint{position:fixed;left:16px;bottom:18px;max-width:46ch;font-size:14px;color:var(--ash);text-shadow:0 1px 6px #000}
+#intro{position:fixed;inset:0;background:var(--ink);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:24px;text-align:center}
+#intro h1{font-size:clamp(34px,7vw,72px);margin:0;font-weight:400;letter-spacing:.01em}
+#intro p{max-width:52ch;line-height:1.6;color:var(--ash);margin:0}
+#start{background:var(--blood);border-color:var(--blood);font-size:17px;padding:12px 26px}
+#err{color:#ff7b7b}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="cv" width="1280" height="720"></canvas></div>
+<div id="hud"><span id="status">Visible</span><div id="bar"><i></i></div></div>
+<div id="hint">Bring both hands together in front of the camera. Space triggers it by hand.</div>
+<div id="tools"><button id="bg">Capture background</button><button id="dbg">Show hand points</button></div>
+<div id="intro">
+  <h1>Crow Vanish</h1>
+  <p>Join your hands in front of the camera, the way Itachi does it: index and middle fingers up, the rest folded. Any hands-together pose works. A flock of crows carries you out of the frame. Join your hands again and they bring you back.</p>
+  <p>For a clean disappearance, capture the empty background first (button at the bottom right): you get 5 seconds to step out of the frame.</p>
+  <button id="start">Start camera</button>
+  <p id="err"></p>
+</div>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/selfie_segmentation.js" crossorigin="anonymous"></script>
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('cv'),ctx=cv.getContext('2d');
+const video=document.createElement('video');video.playsInline=true;video.muted=true;
+const mk=(w,h)=>{const c=document.createElement('canvas');c.width=w;c.height=h;return c};
+const ease=u=>{u=Math.max(0,Math.min(1,u));return u*u*(3-2*u)};
+const CFG={hold:.2,dur:2.6,crows:110,needSeal:false}; // needSeal:true also requires index+middle up, others folded
+
+let W=1280,H=720,pc,pctx,plate,sx,hands,seg;
+let state='visible',T=0,presence=1,armed=true,poseT=0,lastPose=0;
+let debug=false,countdown=0,hasPlate=false,last=performance.now();
+let handsRes=[],mask=null,cells=[],crows=[];
+
+/* ---------- gesture ---------- */
+const d=(a,b)=>Math.hypot((a.x-b.x)*W/H,a.y-b.y);
+function box(l){let x0=9,y0=9,x1=-9,y1=-9;for(const p of l){const x=p.x*W/H;x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,p.y);y1=Math.max(y1,p.y)}return{x0,y0,x1,y1}}
+function seal(l){
+  const w=l[0];
+  const ext=(t,p)=>d(l[t],w)>d(l[p],w)*1.15;
+  const fold=(t,p)=>d(l[t],w)<d(l[p],w)*1.08;
+  return ext(8,6)&&ext(12,10)&&fold(16,14)&&fold(20,18);
+}
+let lastClose=-1e9;
+/* joined = both hands touch / overlap / are close, or they merged into one detection right after being close */
+function gesture(now){
+  if(handsRes.length>=2){
+    const a=handsRes[0],b=handsRes[1],A=box(a),B=box(b);
+    const sz=(d(a[0],a[9])+d(b[0],b[9]))/2,m=sz*.35;
+    const touch=A.x0-m<B.x1&&B.x0-m<A.x1&&A.y0-m<B.y1&&B.y0-m<A.y1;
+    const near=d(a[9],b[9])<sz*1.7;
+    const ok=(touch||near)&&(!CFG.needSeal||(seal(a)&&seal(b)));
+    if(ok)lastClose=now;
+    return ok;
+  }
+  return handsRes.length===1&&now-lastClose<700&&(!CFG.needSeal||seal(handsRes[0]));
+}
+
+/* ---------- body sampling (where crows spawn / land) ---------- */
+function sampleCells(){
+  sx.clearRect(0,0,80,45);sx.save();sx.translate(80,0);sx.scale(-1,1);
+  sx.drawImage(mask,0,0,80,45);sx.restore();
+  const p=sx.getImageData(0,0,80,45).data;cells=[];
+  for(let i=0;i<3600;i++)if(p[i*4+3]>128)cells.push([(i%80+.5)*W/80,(~~(i/80)+.5)*H/45]);
+}
+
+/* ---------- crows ---------- */
+function spawn(type){
+  for(let i=0;i<CFG.crows;i++){
+    const p=cells.length?cells[(Math.random()*cells.length)|0]:[W*(.3+Math.random()*.4),H*(.2+Math.random()*.7)];
+    const c={type,t:0,dl:Math.random(),ph:Math.random()*6.28,sp:14+Math.random()*8,sz:.7+Math.random()*.7};
+    if(type==='out'){
+      c.x=p[0];c.y=p[1];c.h=-Math.PI/2+(Math.random()-.5)*2.2;
+      c.v=250+Math.random()*350;c.cur=(Math.random()-.5)*1.2;
+    }else{
+      const e=Math.random()*4|0,m=90;
+      c.x0=e<2?Math.random()*W:(e===2?-m:W+m);
+      c.y0=e<2?(e===0?-m:H+m):Math.random()*H;
+      c.x1=p[0];c.y1=p[1];
+      c.cx=(c.x0+c.x1)/2+(Math.random()-.5)*500;
+      c.cy=(c.y0+c.y1)/2+(Math.random()-.5)*500;
+      c.dur=.9+Math.random()*.7;c.x=c.x0;c.y=c.y0;c.h=0;
+    }
+    crows.push(c);
+  }
+}
+function updCrows(dt){
+  for(let i=crows.length-1;i>=0;i--){
+    const c=crows[i];c.t+=dt;if(c.t<c.dl)continue;
+    const t=c.t-c.dl;c.ph+=dt*c.sp;
+    if(c.type==='out'){
+      c.h+=c.cur*dt;c.v+=dt*160;
+      c.x+=Math.cos(c.h)*c.v*dt;c.y+=Math.sin(c.h)*c.v*dt;c.sc=c.sz*(1+t*.5);
+      if(t>4||c.x<-120||c.x>W+120||c.y<-120||c.y>H+120)crows.splice(i,1);
+    }else{
+      const u=Math.min(t/c.dur,1),e=ease(u),v=1-e;
+      const nx=v*v*c.x0+2*v*e*c.cx+e*e*c.x1,ny=v*v*c.y0+2*v*e*c.cy+e*e*c.y1;
+      c.h=Math.atan2(ny-c.y,nx-c.x);c.x=nx;c.y=ny;c.sc=c.sz*(1.4-.8*e);
+      if(u>=1)crows.splice(i,1);
+    }
+  }
+}
+function drawCrow(x,y,s,h,ph){
+  const wy=16*(.3+.7*Math.abs(Math.cos(ph)));
+  ctx.save();ctx.translate(x,y);ctx.rotate(h);ctx.scale(s,s);
+  ctx.beginPath();
+  ctx.ellipse(0,0,9,3.2,0,0,6.283);
+  ctx.moveTo(8,-1.6);ctx.lineTo(15,0);ctx.lineTo(8,1.6);
+  ctx.moveTo(-8,-2);ctx.lineTo(-15,-3.6);ctx.lineTo(-15,3.6);ctx.lineTo(-8,2);
+  for(const k of[-1,1]){
+    ctx.moveTo(4,0);ctx.quadraticCurveTo(2,k*wy*.8,-9,k*wy);
+    ctx.quadraticCurveTo(-3,k*wy*.35,-6,0);
+  }
+  ctx.fill();ctx.restore();
+}
+
+/* ---------- state ---------- */
+function trigger(){
+  if(state!=='visible'&&state!=='hidden')return;
+  const out=state==='visible';
+  state=out?'vanishing':'appearing';T=0;spawn(out?'out':'in');
+}
+
+/* ---------- render (called once per segmentation result) ---------- */
+function render(){
+  const now=performance.now(),dt=Math.min((now-last)/1000,.1);last=now;
+  if(mask)sampleCells();else cells=[];
+
+  if(state==='vanishing'||state==='appearing'){
+    T+=dt;
+    presence=state==='vanishing'?1-ease((T-.15)/1.6):ease((T-.7)/1.6);
+    if(T>=CFG.dur){state=state==='vanishing'?'hidden':'visible';presence=state==='hidden'?0:1}
+  }
+
+  const on=gesture(now);
+  if(on){poseT+=dt;lastPose=now}else if(now-lastPose>200)poseT=0;
+  if(!on&&poseT===0)armed=true;
+  if(armed&&poseT>=CFG.hold&&(state==='visible'||state==='hidden')){trigger();armed=false;poseT=0}
+
+  ctx.save();ctx.translate(W,0);ctx.scale(-1,1);ctx.drawImage(video,0,0,W,H);ctx.restore();
+
+  if(presence<1){
+    pctx.globalCompositeOperation='source-over';pctx.clearRect(0,0,W,H);
+    if(mask){
+      pctx.filter='blur(8px)';
+      for(let k=0;k<2;k++){pctx.save();pctx.translate(W,0);pctx.scale(-1,1);pctx.drawImage(mask,0,0,W,H);pctx.restore()}
+    }else{pctx.fillStyle='#000';pctx.fillRect(0,0,W,H)}
+    pctx.filter='none';pctx.globalCompositeOperation='source-in';
+    if(hasPlate){pctx.save();pctx.translate(W,0);pctx.scale(-1,1);pctx.drawImage(plate,0,0,W,H);pctx.restore()}
+    else{pctx.fillStyle='#0b0b12';pctx.fillRect(0,0,W,H)}
+    ctx.globalAlpha=1-presence;ctx.drawImage(pc,0,0);ctx.globalAlpha=1;
+  }
+
+  updCrows(dt);
+  ctx.fillStyle='#050507';const K=H/720*1.5;
+  for(const c of crows)if(c.t>=c.dl)drawCrow(c.x,c.y,(c.sc||c.sz)*K,c.h,c.ph);
+
+  const k=(state==='vanishing'||state==='appearing')?Math.sin(Math.PI*T/CFG.dur):0;
+  if(k>0){
+    const g=ctx.createRadialGradient(W/2,H/2,H*.25,W/2,H/2,H*.9);
+    g.addColorStop(0,'rgba(0,0,0,0)');g.addColorStop(1,`rgba(130,0,12,${.65*k})`);
+    ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+    ctx.fillStyle=`rgba(0,0,0,${.25*k})`;ctx.fillRect(0,0,W,H);
+  }
+
+  if(debug){ctx.fillStyle='#ff3040';for(const l of handsRes)for(const p of l){ctx.beginPath();ctx.arc((1-p.x)*W,p.y*H,4,0,6.283);ctx.fill()}}
+
+  if(countdown>0){
+    countdown-=dt;
+    ctx.fillStyle='rgba(0,0,0,.45)';ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='rgba(241,234,234,.92)';ctx.textAlign='center';
+    ctx.font=`${H*.3}px Georgia,serif`;ctx.fillText(Math.max(1,Math.ceil(countdown)),W/2,H*.58);
+    ctx.font=`${H*.05}px Georgia,serif`;ctx.fillText('Step out of the frame',W/2,H*.7);
+    if(countdown<=0){plate.getContext('2d').drawImage(video,0,0,W,H);hasPlate=true}
+  }
+
+  $('status').textContent=({visible:'Visible',vanishing:'Vanishing…',hidden:'Hidden',appearing:'Returning…'})[state]+'    Hands seen: '+handsRes.length+(hasPlate?'':'    No background captured');
+  $('bar').firstElementChild.style.width=Math.min(poseT/CFG.hold,1)*100+'%';
+}
+
+/* ---------- boot ---------- */
+async function loop(){
+  if(video.readyState>=2){
+    try{await hands.send({image:video})}catch(e){console.error(e)}
+    if(seg){try{await seg.send({image:video})}catch(e){console.error(e)}}
+    try{render()}catch(e){console.error(e)}
+  }
+  requestAnimationFrame(loop);
+}
+$('start').onclick=async()=>{
+  const b=$('start');b.disabled=true;b.textContent='Loading models…';$('err').textContent='';
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720,facingMode:'user'},audio:false});
+    video.srcObject=s;await video.play();
+    W=cv.width=video.videoWidth;H=cv.height=video.videoHeight;
+    pc=mk(W,H);pctx=pc.getContext('2d');plate=mk(W,H);
+    sx=mk(80,45).getContext('2d',{willReadFrequently:true});
+    hands=new Hands({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`});
+    hands.setOptions({maxNumHands:2,modelComplexity:1,minDetectionConfidence:.5,minTrackingConfidence:.4});
+    hands.onResults(r=>{handsRes=r.multiHandLandmarks||[]});
+    await hands.initialize();
+    try{
+      seg=new SelfieSegmentation({locateFile:f=>`https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/${f}`});
+      seg.setOptions({modelSelection:1});seg.onResults(r=>{mask=r.segmentationMask});
+      await seg.initialize();
+    }catch(e){console.error(e);seg=null;$('hint').textContent='Body segmentation did not load, so the whole frame fades instead of just you.'}
+    $('intro').remove();last=performance.now();loop();
+  }catch(e){
+    console.error(e);b.disabled=false;b.textContent='Start camera';
+    $('err').textContent='Could not start: '+(e.message||e)+'. Allow camera access and open this page from http://localhost.';
+  }
+};
+const startCapture=()=>{if(video.srcObject)countdown=5};
+$('bg').onclick=startCapture;
+$('dbg').onclick=()=>{debug=!debug;$('dbg').textContent=debug?'Hide hand points':'Show hand points'};
+addEventListener('keydown',e=>{
+  if(e.code==='Space'){e.preventDefault();trigger()}
+  if(e.key==='b'||e.key==='B')startCapture();
+  if(e.key==='d'||e.key==='D')$('dbg').click();
+});
+</script>
+</body>
+</html>
