@@ -2,7 +2,7 @@
 
 **A gesture-controlled vanish and return visual effect, powered by your webcam.**
 
-Crowfall is a browser-based computer-vision experiment. Bring your hands together and a flock of animated crows carries your on-screen silhouette away. Repeat the gesture to return.
+Crowfall is an open-source, browser-based computer-vision experiment. Bring your hands together and a flock of animated crows carries your on-screen silhouette away. Repeat the gesture to return.
 
 > This is an experimental creative-coding project. Camera tracking and segmentation depend on lighting, camera quality, browser support, and network access to the MediaPipe assets.
 
@@ -87,7 +87,12 @@ The page requests camera access to perform hand tracking and segmentation in the
 
 ```text
 Crowfall/
+├── .github/
+│   └── workflows/
+│       └── pages.yml
 ├── index.html
+├── LICENSE
+├── CONTRIBUTING.md
 └── README.md
 ```
 
@@ -98,9 +103,11 @@ Crowfall/
 - If background capture is skipped, the revealed area uses a dark fallback.
 - Model assets require an internet connection on first load.
 
-## License
+## Open source
 
-No license has been specified yet. All rights remain with the author unless a license is added to this repository.
+Crowfall is licensed under the [MIT License](LICENSE). Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+The MIT license applies to this repository's original code and documentation. Third-party libraries and model assets remain subject to their respective licenses and terms.
 
 ---
 
