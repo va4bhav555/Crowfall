@@ -109,6 +109,14 @@ Crowfall is licensed under the [MIT License](LICENSE). Contributions are welcome
 
 The MIT license applies to this repository's original code and documentation. Third-party libraries and model assets remain subject to their respective licenses and terms.
 
+## Support the creator
+
+If you enjoy this project and want to support more independent builds, you can do so here:
+
+<p align="center"><a href="https://va4bhav555.github.io/vaibhav-support/"><img src="https://img.shields.io/badge/SUPPORT%20MY%20WORK-Show%20some%20love-F5C451?style=for-the-badge&logo=githubsponsors&logoColor=111827" alt="Support my work" /></a></p>
+
+**[Support my work →](https://va4bhav555.github.io/vaibhav-support/)**
+
 ---
 
 Made by [Vaibhav](https://github.com/va4bhav555).
